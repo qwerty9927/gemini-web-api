@@ -762,13 +762,27 @@ class GeminiHandler(BaseHTTPRequestHandler):
             return None, None, None, f"Unknown model: {model_name}"
         return model_name, cfg["mode"], (think_override if think_override is not None else cfg["think"]), None
 
+    _TRANSIENT_ERROR_PREFIXES = (
+        "I encountered an error doing what you asked.",
+    )
+
     def _call_gemini(self, prompt, model_id, think_mode, tools, file_refs=None):
-        raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs)
-        text = extract_response_text(raw)
-        tool_calls = None
-        if tools and text:
-            text, tool_calls = parse_tool_calls(text)
-        return text or "", tool_calls
+        last_err = None
+        for attempt in range(CONFIG["retry_attempts"]):
+            raw = gemini_stream_generate(prompt, model_id, think_mode, file_refs)
+            text = extract_response_text(raw)
+            if text and text.startswith(self._TRANSIENT_ERROR_PREFIXES):
+                last_err = RuntimeError(f"Gemini upstream returned error message: {text}")
+                if attempt < CONFIG["retry_attempts"] - 1:
+                    log(f"Upstream error text, retry {attempt+1}/{CONFIG['retry_attempts']}: {text}")
+                    time.sleep(CONFIG["retry_delay_sec"])
+                    continue
+                raise last_err
+            tool_calls = None
+            if tools and text:
+                text, tool_calls = parse_tool_calls(text)
+            return text or "", tool_calls
+        raise last_err or RuntimeError("Gemini upstream call failed")
 
     def handle_chat(self, body: bytes):
         req = json.loads(body)

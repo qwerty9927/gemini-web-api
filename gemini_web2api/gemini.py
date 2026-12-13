@@ -189,6 +189,11 @@ def _extract_texts_from_line(line: str) -> list:
         return []
 
 
+_TRANSIENT_ERROR_PREFIXES = (
+    "I encountered an error doing what you asked.",
+)
+
+
 def extract_response_text(raw: str) -> str:
     """Parse full response to get final text."""
     bard_err = re.search(r'BardErrorInfo\s*\[(\d+)\]', raw)
@@ -199,7 +204,10 @@ def extract_response_text(raw: str) -> str:
         for t in _extract_texts_from_line(line):
             if len(t) > len(last_text):
                 last_text = t
-    return clean_text(last_text)
+    cleaned = clean_text(last_text)
+    if cleaned.startswith(_TRANSIENT_ERROR_PREFIXES):
+        raise RuntimeError(f"Gemini upstream returned error message: {cleaned}")
+    return cleaned
 
 
 def generate(prompt: str, model_id: int, think_mode: int, file_refs: list = None, extra_fields: dict = None) -> str:
