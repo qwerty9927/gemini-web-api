@@ -15,6 +15,8 @@ def main():
     parser.add_argument("--config", type=str, default=None)
     parser.add_argument("--cookie-file", type=str, default=None)
     parser.add_argument("--proxy", type=str, default=None, help="HTTP proxy, e.g. http://127.0.0.1:7890")
+    parser.add_argument("--audit-log-file", type=str, default=None, help="JSONL audit log path for /v1/chat/completions")
+    parser.add_argument("--audit-word-limit", type=int, default=None, help="Max words per logged request/response")
     parser.add_argument("--version", action="version", version=f"gemini-web2api {__version__}")
     args = parser.parse_args()
 
@@ -28,6 +30,11 @@ def main():
         CONFIG["cookie_file"] = args.cookie_file
     if args.proxy:
         CONFIG["proxy"] = args.proxy
+    if args.audit_log_file is not None:
+        CONFIG["audit_log_file"] = args.audit_log_file or None
+        CONFIG["audit_log_enabled"] = bool(args.audit_log_file)
+    if args.audit_word_limit is not None:
+        CONFIG["audit_log_word_limit"] = args.audit_word_limit
 
     port = CONFIG["port"]
     server = ThreadedServer((CONFIG["host"], port), GeminiHandler)
@@ -39,6 +46,11 @@ def main():
     print(f"  Proxy:     {CONFIG.get('proxy') or 'system env'}")
     print(f"  Streaming: {'httpx (true streaming)' if HAS_HTTPX else 'urllib (buffered)'}")
     print(f"  Temporary: {'yes' if CONFIG.get('temporary_chats', False) else 'no'}")
+    audit_file = CONFIG.get("audit_log_file")
+    audit_enabled = CONFIG.get("audit_log_enabled", False) and audit_file
+    audit_limit = CONFIG.get("audit_log_word_limit", 1000)
+    audit_status = f"{audit_file} (limit={audit_limit} words)" if audit_enabled else "disabled"
+    print(f"  Audit Log: {audit_status}")
     print()
     try:
         server.serve_forever()

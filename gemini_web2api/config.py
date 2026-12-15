@@ -17,6 +17,9 @@ DEFAULT_CONFIG = {
     "proxy": None,
     "api_keys": [],
     "temporary_chats": False,
+    "audit_log_enabled": True,
+    "audit_log_file": "audit.jsonl",
+    "audit_log_word_limit": 1000,
 }
 
 CONFIG = dict(DEFAULT_CONFIG)

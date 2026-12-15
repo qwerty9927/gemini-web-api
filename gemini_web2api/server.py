@@ -11,6 +11,7 @@ from .models import MODELS, resolve_model
 from .gemini import generate, generate_stream, log
 from .tools import messages_to_prompt, parse_tool_calls, google_contents_to_prompt, parse_google_function_calls
 from .multimodal import detect_image_mime, fetch_image_bytes, upload_image
+from .audit import format_chat_response, sanitize_chat_request, write_chat_audit_log
 from . import __version__
 
 
@@ -174,92 +175,158 @@ class GeminiHandler(BaseHTTPRequestHandler):
     # ─── /v1/chat/completions ─────────────────────────────────────────────────
 
     def _handle_chat(self, body: bytes):
-        req = self._parse_body(body)
-        if req is None:
-            self.send_json({"error": {"message": "invalid JSON"}}, 400)
-            return
-        model_name, model_id, think_mode, err, extra_fields = resolve_model(
-            req.get("model", CONFIG["default_model"]))
-        if err:
-            self.send_json({"error": {"message": err}}, 400)
-            return
-
-        tools = req.get("tools")
-        tool_choice = req.get("tool_choice", "auto")
-        prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
-        if not prompt.strip():
-            self.send_json({"error": {"message": "empty prompt"}}, 400)
-            return
-
-        stream = req.get("stream", False)
+        start_time = time.monotonic()
         cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-        try:
-            file_refs = _upload_images(images)
-        except RuntimeError as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
+        client_ip = self.client_address[0] if self.client_address else "-"
+        requested_model = ""
+        resolved_model = ""
+        stream = False
+        status = 500
+        request_text = ""
+        response_text = ""
+        tool_calls = None
+        audit_error = None
+        audited = False
 
-        if stream and (not tools or tool_choice == "none"):
+        def record_audit():
+            nonlocal audited
+            if audited:
+                return
+            audited = True
+            write_chat_audit_log(
+                request_id=cid,
+                client_ip=client_ip,
+                requested_model=requested_model,
+                resolved_model=resolved_model,
+                stream=stream,
+                status=status,
+                duration_ms=int((time.monotonic() - start_time) * 1000),
+                request_text=request_text,
+                response_text=response_text,
+                tool_calls=tool_calls,
+                error=audit_error,
+            )
+
+        try:
+            req = self._parse_body(body)
+            if not isinstance(req, dict):
+                request_text = sanitize_chat_request(None, body)
+                status = 400
+                audit_error = "invalid JSON"
+                record_audit()
+                self.send_json({"error": {"message": "invalid JSON"}}, 400)
+                return
+
+            requested_model = str(req.get("model", CONFIG["default_model"]))
+            stream = bool(req.get("stream", False))
+            request_text = sanitize_chat_request(req, body)
+
+            model_name, model_id, think_mode, err, extra_fields = resolve_model(requested_model)
+            if err:
+                status = 400
+                audit_error = err
+                record_audit()
+                self.send_json({"error": {"message": err}}, 400)
+                return
+            resolved_model = model_name
+
+            tools = req.get("tools")
+            tool_choice = req.get("tool_choice", "auto")
+            prompt, images = messages_to_prompt(req.get("messages", []), tools, tool_choice)
+            if not prompt.strip():
+                status = 400
+                audit_error = "empty prompt"
+                record_audit()
+                self.send_json({"error": {"message": "empty prompt"}}, 400)
+                return
+
             try:
-                self._start_sse()
-                first_chunk = {
-                    "id": cid,
-                    "object": "chat.completion.chunk",
-                    "created": int(time.time()),
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"role": "assistant"},
-                        "finish_reason": None,
-                    }],
-                }
-                self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
-                self.wfile.flush()
-                for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
-                    chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                             "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
-                    self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                file_refs = _upload_images(images)
+            except RuntimeError as e:
+                status = 502
+                audit_error = f"upstream error: {e}"
+                record_audit()
+                self.send_json({"error": {"message": audit_error}}, 502)
+                return
+
+            if stream and (not tools or tool_choice == "none"):
+                streamed_parts = []
+                status = 200
+                try:
+                    self._start_sse()
+                    first_chunk = {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": int(time.time()),
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"role": "assistant"},
+                            "finish_reason": None,
+                        }],
+                    }
+                    self.wfile.write(f"data: {json.dumps(first_chunk)}\n\n".encode())
                     self.wfile.flush()
-                end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                       "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
-                self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                    for delta in generate_stream(prompt, model_id, think_mode, file_refs, extra_fields):
+                        if delta:
+                            streamed_parts.append(delta)
+                        chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                                 "model": model_name, "choices": [{"index": 0, "delta": {"content": delta}, "finish_reason": None}]}
+                        self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
+                        self.wfile.flush()
+                    end = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                           "model": model_name, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+                    self.wfile.write(f"data: {json.dumps(end)}\n\n".encode())
+                    response_text = "".join(streamed_parts)
+                    record_audit()
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    response_text = "".join(streamed_parts)
+                    audit_error = "client disconnected"
+                except Exception as e:
+                    response_text = "".join(streamed_parts)
+                    audit_error = f"stream error: {e}"
+                    log(f"Stream error: {e}")
+                return
+
+            try:
+                text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
+            except Exception as e:
+                status = 502
+                audit_error = f"upstream error: {e}"
+                record_audit()
+                self.send_json({"error": {"message": audit_error}}, 502)
+                return
+
+            if tools and text and tool_choice != "none":
+                text, tool_calls = parse_tool_calls(text)
+            msg = {"role": "assistant", "content": text or None}
+            if tool_calls:
+                msg["tool_calls"] = tool_calls
+            finish = "tool_calls" if tool_calls else "stop"
+
+            status = 200
+            response_text = format_chat_response(text, tool_calls)
+            record_audit()
+
+            if stream:
+                self._start_sse()
+                chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
+                         "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
+                self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            except Exception as e:
-                log(f"Stream error: {e}")
-            return
-
-        try:
-            text = generate(prompt, model_id, think_mode, file_refs, extra_fields)
-        except Exception as e:
-            self.send_json({"error": {"message": f"upstream error: {e}"}}, 502)
-            return
-
-        tool_calls = None
-        if tools and text and tool_choice != "none":
-            text, tool_calls = parse_tool_calls(text)
-        msg = {"role": "assistant", "content": text or None}
-        if tool_calls:
-            msg["tool_calls"] = tool_calls
-        finish = "tool_calls" if tool_calls else "stop"
-
-        if stream:
-            self._start_sse()
-            chunk = {"id": cid, "object": "chat.completion.chunk", "created": int(time.time()),
-                     "model": model_name, "choices": [{"index": 0, "delta": msg, "finish_reason": finish}]}
-            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode())
-            self.wfile.write(b"data: [DONE]\n\n")
-            self.wfile.flush()
-        else:
-            self.send_json({
-                "id": cid, "object": "chat.completion", "created": int(time.time()),
-                "model": model_name,
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
-                          "total_tokens": (len(prompt)+len(text or ""))//4},
-            })
+            else:
+                self.send_json({
+                    "id": cid, "object": "chat.completion", "created": int(time.time()),
+                    "model": model_name,
+                    "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+                    "usage": {"prompt_tokens": len(prompt)//4, "completion_tokens": len(text or "")//4,
+                              "total_tokens": (len(prompt)+len(text or ""))//4},
+                })
+        finally:
+            record_audit()
 
     # ─── /v1/responses (Codex CLI) ───────────────────────────────────────────
 

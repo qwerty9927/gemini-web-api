@@ -71,9 +71,13 @@ CONFIG = dict(DEFAULT_CONFIG)
 #   1=FAST, 2=THINKING, 3=PRO, 4=AUTO, 5=FAST_DYNAMIC_THINKING, 6=FLASH_LITE
 
 MODELS = {
+    "gemini-3.8-flash": {
+        "mode": 1, "think": 4,
+        "desc": "Latest all-around model (Gemini 3.8 Flash)",
+    },
     "gemini-3.7-flash": {
         "mode": 1, "think": 4,
-        "desc": "Latest all-around model (Gemini 3.7 Flash)",
+        "desc": "All-around model (Gemini 3.7 Flash)",
     },
     "gemini-3.6-flash": {
         "mode": 1, "think": 4,
@@ -94,6 +98,10 @@ MODELS = {
     "gemini-auto": {
         "mode": 4, "think": 4,
         "desc": "Auto model selection",
+    },
+    "gemini-4-hydrogen": {
+        "mode": 4, "think": 4,
+        "desc": "Gemini 4 Hydrogen (Auto model selection)",
     },
     "gemini-3.5-flash-thinking-lite": {
         "mode": 5, "think": 0,

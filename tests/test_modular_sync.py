@@ -1,13 +1,17 @@
 import http.client
 import base64
 import json
+import os
+import tempfile
 import threading
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs
 
+from gemini_web2api.audit import sanitize_chat_request, truncate_words
 from gemini_web2api.config import CONFIG, DEFAULT_CONFIG
 from gemini_web2api.gemini import _build_payload
+from gemini_web2api.models import MODELS, resolve_model
 from gemini_web2api.server import GeminiHandler, ThreadedServer
 from gemini_web2api.tools import google_contents_to_prompt, messages_to_prompt
 
@@ -156,6 +160,7 @@ class StreamingEndpointTests(unittest.TestCase):
         self.original_config = dict(CONFIG)
         CONFIG["api_keys"] = []
         CONFIG["log_requests"] = False
+        CONFIG["audit_log_enabled"] = False
 
     def tearDown(self):
         CONFIG.clear()
@@ -439,6 +444,177 @@ class StreamingEndpointTests(unittest.TestCase):
         self.assertEqual(events[3][1]["delta"], '{"city":"Shanghai"}')
         self.assertEqual(events[4][1]["arguments"], '{"city":"Shanghai"}')
         self.assertEqual(events[-1][1]["response"]["output"][0]["name"], "get_weather")
+
+
+class ModelResolutionTests(unittest.TestCase):
+    def test_gemini_3_8_flash_resolves_directly(self):
+        self.assertIn("gemini-3.8-flash", MODELS)
+        self.assertEqual(
+            resolve_model("gemini-3.8-flash"),
+            ("gemini-3.8-flash", 1, 4, None, None),
+        )
+        self.assertEqual(
+            resolve_model("gemini-3.8-flash@think=0"),
+            ("gemini-3.8-flash", 1, 0, None, None),
+        )
+
+    def test_gemini_4_hydrogen_resolves_directly(self):
+        self.assertIn("gemini-4-hydrogen", MODELS)
+        self.assertEqual(
+            resolve_model("gemini-4-hydrogen"),
+            ("gemini-4-hydrogen", 4, 4, None, None),
+        )
+        self.assertEqual(
+            resolve_model("gemini-4-hydrogen@think=0"),
+            ("gemini-4-hydrogen", 4, 0, None, None),
+        )
+
+
+class AuditLogTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = ThreadedServer(("127.0.0.1", 0), GeminiHandler)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=5)
+
+    def setUp(self):
+        self.original_config = dict(CONFIG)
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.audit_path = os.path.join(self.tmpdir.name, "audit.jsonl")
+        CONFIG["api_keys"] = []
+        CONFIG["log_requests"] = False
+        CONFIG["audit_log_enabled"] = True
+        CONFIG["audit_log_file"] = self.audit_path
+        CONFIG["audit_log_word_limit"] = 1000
+
+    def tearDown(self):
+        CONFIG.clear()
+        CONFIG.update(self.original_config)
+        self.tmpdir.cleanup()
+
+    def post_raw(self, path, raw_body: bytes):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        connection.request(
+            "POST",
+            path,
+            body=raw_body,
+            headers={"Content-Type": "application/json"},
+        )
+        response = connection.getresponse()
+        body = response.read().decode()
+        connection.close()
+        return response.status, body
+
+    def _read_audit_entries(self):
+        with open(self.audit_path, "r", encoding="utf-8") as f:
+            return [json.loads(line) for line in f if line.strip()]
+
+    def test_truncate_words_enforces_1000_word_limit(self):
+        short_text = " ".join(f"w{i}" for i in range(10))
+        self.assertEqual(truncate_words(short_text, 1000), (short_text, 10, False))
+
+        long_text = " ".join(f"w{i}" for i in range(1200))
+        truncated, count, flag = truncate_words(long_text, 1000)
+        self.assertEqual(count, 1200)
+        self.assertTrue(flag)
+        self.assertTrue(truncated.endswith(" ... [truncated]"))
+        kept_words = truncated[: -len(" ... [truncated]")].split()
+        self.assertEqual(len(kept_words), 1000)
+        self.assertEqual(kept_words[0], "w0")
+        self.assertEqual(kept_words[-1], "w999")
+
+    def test_sanitize_chat_request_strips_base64_images(self):
+        b64 = base64.b64encode(b"fake png bytes").decode()
+        formatted = sanitize_chat_request({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect this"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/pic.png"}},
+                ],
+            }]
+        })
+        self.assertIn("Inspect this", formatted)
+        self.assertIn("[base64 image omitted]", formatted)
+        self.assertIn("[image: https://example.com/pic.png]", formatted)
+        self.assertNotIn(b64, formatted)
+
+    @mock.patch("gemini_web2api.server.generate")
+    def test_chat_non_streaming_writes_audit_log_with_word_limit(self, generate):
+        long_prompt = " ".join(f"req{i}" for i in range(1200))
+        long_reply = " ".join(f"resp{i}" for i in range(1100))
+        generate.return_value = long_reply
+
+        status, _ = self.post_raw(
+            "/v1/chat/completions",
+            json.dumps({
+                "model": "gemini-3.8-flash",
+                "messages": [{"role": "user", "content": long_prompt}],
+            }).encode(),
+        )
+
+        self.assertEqual(status, 200)
+        entries = self._read_audit_entries()
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry["status"], 200)
+        self.assertEqual(entry["resolved_model"], "gemini-3.8-flash")
+        self.assertFalse(entry["stream"])
+        self.assertEqual(entry["request_words"], 1201)  # "[user]:" + 1200 words
+        self.assertTrue(entry["request_truncated"])
+        self.assertEqual(entry["response_words"], 1100)
+        self.assertTrue(entry["response_truncated"])
+        self.assertEqual(len(entry["request"][: -len(" ... [truncated]")].split()), 1000)
+        self.assertEqual(len(entry["response"][: -len(" ... [truncated]")].split()), 1000)
+
+    @mock.patch("gemini_web2api.server.generate_stream")
+    def test_chat_streaming_accumulates_deltas_in_audit_log(self, generate_stream):
+        generate_stream.return_value = iter(["hello ", "world", "!"])
+
+        status, _ = self.post_raw(
+            "/v1/chat/completions",
+            json.dumps({
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "stream": True,
+            }).encode(),
+        )
+
+        self.assertEqual(status, 200)
+        entries = self._read_audit_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertTrue(entries[0]["stream"])
+        self.assertEqual(entries[0]["status"], 200)
+        self.assertEqual(entries[0]["response"], "hello world!")
+        self.assertFalse(entries[0]["response_truncated"])
+
+    @mock.patch("gemini_web2api.server.generate", side_effect=RuntimeError("boom"))
+    def test_chat_errors_are_audited(self, _generate):
+        status_400, _ = self.post_raw("/v1/chat/completions", b"{bad json")
+        status_502, _ = self.post_raw(
+            "/v1/chat/completions",
+            json.dumps({
+                "model": "gemini-3.6-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+            }).encode(),
+        )
+
+        self.assertEqual(status_400, 400)
+        self.assertEqual(status_502, 502)
+        entries = self._read_audit_entries()
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[0]["status"], 400)
+        self.assertEqual(entries[0]["error"], "invalid JSON")
+        self.assertEqual(entries[1]["status"], 502)
+        self.assertIn("boom", entries[1]["error"])
 
 
 if __name__ == "__main__":
